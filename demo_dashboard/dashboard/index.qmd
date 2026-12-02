@@ -30,7 +30,55 @@ source("R/panels.R")   # shared palettes, theme and plot builders
 bh  <- read_csv("data/bethel_boreholes.csv", show_col_types = FALSE) |>
   # Configure binary label for permafrost visibility
   mutate(across(c(permafrost, talik, visible_ice, massive_ice),
-                ~factor(.x, levels = c("Yes", "No"))))
+                ~factor(.x, levels = c("Yes", "No"))),
+         # a depth to frozen ground of 0 m is a placeholder, not a measurement
+         pf_top_m = na_if(pf_top_m, 0)) |>
+  # Time of year the hole was drilled (northern-hemisphere meteorological seasons)
+  mutate(drill_date = as.Date(drill_date),
+         month  = factor(month.abb[as.integer(format(drill_date, "%m"))],
+                         levels = month.abb),
+         season = factor(case_when(
+                    month %in% c("Dec", "Jan", "Feb") ~ "Winter",
+                    month %in% c("Mar", "Apr", "May") ~ "Spring",
+                    month %in% c("Jun", "Jul", "Aug") ~ "Summer",
+                    month %in% c("Sep", "Oct", "Nov") ~ "Fall"),
+                    levels = c("Winter", "Spring", "Summer", "Fall")))
+
+# depth-to-frozen-ground plot with the depth axis starting at the shallowest
+# recorded depth across ALL boreholes, so every season tab starts at the same depth
+pf_lo <- min(bh$pf_top_m, na.rm = TRUE)
+depth_panel <- function(d, when = NULL) {
+  if (all(is.na(d$pf_top_m)))
+    return(ggplot() + theme_void() +
+             annotate("text", x = 0, y = 0, colour = "grey40",
+                      label = paste("No depth-to-frozen-ground records\nfrom boreholes drilled in", when)))
+  p <- depth_plot(d)
+  # find the axis that carries depth to frozen ground
+  maps <- c(list(p$mapping), lapply(p$layers, function(l) l$mapping))
+  maps_var <- function(a) any(vapply(maps, function(m)
+    !is.null(m[[a]]) && grepl("pf_top_m", rlang::as_label(m[[a]]), fixed = TRUE),
+    logical(1)))
+  ax <- if (maps_var("y")) "y" else "x"
+
+  # start that axis at the shallowest recorded depth instead of 0, keeping the
+  # existing scale's breaks, labels and direction
+  sc <- p$scales$get_scales(ax)
+  sc <- if (is.null(sc)) {
+    if (ax == "y") scale_y_continuous() else scale_x_continuous()
+  } else sc$clone()
+  tr   <- if (!is.null(sc$transformation)) sc$transformation else sc$trans
+  rev_ <- tr$transform(1) < tr$transform(0)              # e.g. scale_y_reverse()
+  lims <- tr$transform(c(pf_lo, NA))
+  sc$limits <- if (rev_) rev(lims) else lims
+  sc$oob    <- scales::oob_keep
+  sc$expand <- if (rev_) expansion(mult = c(.05, 0)) else expansion(mult = c(0, .05))
+  p$scales  <- p$scales$clone()
+  p$scales$add(sc)
+
+  # say so on the graph (as a caption, so it never sits on top of the data)
+  note <- sprintf("Depth axis starts at %.1f m, the shallowest recorded depth to frozen ground, not at 0 m.", pf_lo)
+  p + labs(caption = paste(c(p$labels$caption, note), collapse = "\n"))
+}
 
 # Load geospatial objects for mapping
 dtm_w    <- rast("data/msgc_dtm_1m_web.tif")
@@ -298,7 +346,7 @@ popup_txt <- paste0(
   "Borehole: ", bh$borehole_id, "<br>",
   "Report: ", bh$report, " (", bh$report_year, ")<br>",
   "Drilled: ", ifelse(is.na(bh$drill_date), "not recorded",
-                      format(bh$drill_date)), "<br>",
+                      paste0(format(bh$drill_date), " (", bh$season, ")")), "<br>",
   "Borehole depth: ", sprintf("%.1f m", bh$depth_m), "<br>",
   "Depth to frozen ground: ",
   ifelse(is.na(bh$pf_top_m), "not reported", sprintf("%.1f m", bh$pf_top_m)), "<br>",
@@ -316,42 +364,59 @@ layers <- list("Permafrost present"    = "permafrost",
                "Visible ground ice"    = "visible_ice",
                "Massive ground ice"    = "massive_ice")
 
+# season of drilling for each borehole, used by the season tick boxes
+season_lbl <- ifelse(is.na(bh$season), "Date not recorded", as.character(bh$season))
+seasons    <- intersect(c(levels(bh$season), "Date not recorded"), season_lbl)
+ids        <- list()
+
 for (nm in names(layers)) {
-  v <- bh[[layers[[nm]]]]
-  m <- addCircleMarkers(m, lng = ~lon, lat = ~lat, group = nm,
+  v   <- bh[[layers[[nm]]]]
+  id  <- paste0(layers[[nm]], "_", seq_len(nrow(bh)))
+  ids[[nm]] <- id
+  m <- addCircleMarkers(m, lng = ~lon, lat = ~lat, group = nm, layerId = id,
                         radius = 4.5, stroke = TRUE, weight = 1, color = "#2b2b2b",
                         fillColor = pal_yn(v), fillOpacity = .9,
                         label = ~site_id, popup = popup_txt)
 }
 
+# Each point already belongs to an indicator layer, so the season boxes are
+# empty layers; this script hides points whose season box is unticked.
+season_js <- "
+function(el, x, data) {
+  var map = this, lm = map.layerManager;
+  function apply() {
+    var on = {};
+    data.seasons.forEach(function(s) { on[s] = map.hasLayer(lm.getLayerGroup(s, true)); });
+    data.ids.forEach(function(id, i) {
+      var pt = lm.getLayer('marker', id);
+      if (pt && pt._path) pt._path.style.display = on[data.season[i]] ? '' : 'none';
+    });
+  }
+  map.on('overlayadd overlayremove', apply);
+  apply();
+}"
+
 m |>
   addLegend(position = "bottomright", pal = pal_yn, values = c("Yes", "No"),
             title = "Reported in<br>borehole log", opacity = .9) |>
   addLayersControl(baseGroups = c("Satellite image", "Topographic map"),
-                   overlayGroups = names(layers),
+                   overlayGroups = c(names(layers), seasons),
                    options = layersControlOptions(collapsed = FALSE)) |>
   hideGroup(setdiff(names(layers), "Permafrost present")) |>
-  addScaleBar(position = "bottomleft")
+  addScaleBar(position = "bottomleft") |>
+  htmlwidgets::onRender(season_js,
+                        data = list(ids = unlist(ids, use.names = FALSE),
+                                    season = rep(season_lbl, length(layers)),
+                                    seasons = seasons))
 ```
 
 ::: {.small .text-muted}
 Source: Synthesis of near-surface permafrost borehole information from Bethel
 geotechnical reports ([doi:10.18739/A2P55DJ80](https://doi.org/10.18739/A2P55DJ80)).
 Tick one indicator at a time in the layer box; click any borehole for its full record.
+Untick a season in the same box to hide boreholes drilled at that time of year
+(Winter = Dec-Feb, Spring = Mar-May, Summer = Jun-Aug, Fall = Sep-Nov).
 :::
-:::
-
-### Column {width="42%"}
-
-```{r}
-#| title: "What the borehole logs record"
-indicator_plot(bh)
-```
-
-```{r}
-#| title: "Depth to frozen ground"
-depth_plot(bh)
-```
 
 ::: {.callout-warning appearance="simple" icon=false}
 **Why ice wedges matter** - wedge ice is a body of nearly pure ice in the ground. When it
@@ -359,6 +424,39 @@ thaws, the surface above it collapses into troughs and ponds rather than settlin
 Knowing where it occurs changes where you would site a building pad, a road, a utility
 run or a field.
 :::
+:::
+
+### Column {width="42%" .tabset}
+
+```{r}
+#| title: "What the logs record"
+indicator_plot(bh)
+```
+
+```{r}
+#| title: "Depth: all"
+depth_panel(bh)
+```
+
+```{r}
+#| title: "Winter"
+depth_panel(filter(bh, season == "Winter"), "winter")
+```
+
+```{r}
+#| title: "Spring"
+depth_panel(filter(bh, season == "Spring"), "spring")
+```
+
+```{r}
+#| title: "Summer"
+depth_panel(filter(bh, season == "Summer"), "summer")
+```
+
+```{r}
+#| title: "Fall"
+depth_panel(filter(bh, season == "Fall"), "fall")
+```
 
 #  The borehole records
 
@@ -373,6 +471,8 @@ tbl <- bh |>
             Report = report,
             `Report year` = report_year,
             Drilled = drill_date,
+            Month = month,
+            Season = season,
             `Depth (m)` = round(depth_m, 1),
             `Depth to frozen ground (m)` = round(pf_top_m, 1),
             `Base of frozen ground not reached` =
@@ -396,6 +496,9 @@ datatable(tbl, rownames = FALSE, filter = "top",
 "Base of frozen ground not reached" marks logs where the driller was still in frozen
 ground at the bottom of the hole, so the permafrost is at least as thick as the hole is
 deep. Blank depth cells are records where the original report gave no value.
+Month and Season come from the drilling date (Winter = Dec-Feb, Spring = Mar-May,
+Summer = Jun-Aug, Fall = Sep-Nov); use the drop-down filters above those columns to
+show one time of year. They are blank where no drilling date was recorded.
 :::
 :::
 
@@ -500,7 +603,7 @@ notes <- data.frame(
     "Terrain model minus its own 61 m moving average. Negative values are ground lying below the local average surface.",
     "Published 25 cm terrain model averaged to a 1 m grid; ellipsoid heights in metres.",
     "Published borehole table, plotted at its recorded latitude and longitude.",
-    "Field Frozen_Ground_Depth_Top, with the value 999 treated as missing per the dataset's metadata."),
+    "Field Frozen_Ground_Depth_Top, with the value 999 treated as missing per the dataset's metadata, and values of 0 m treated as missing (placeholders rather than measurements)."),
   check.names = FALSE)
 knitr::kable(notes)
 ```
